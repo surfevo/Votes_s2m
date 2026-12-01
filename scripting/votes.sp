@@ -50,7 +50,9 @@
  */
 
 #include <source2mod/api>
+#undef REQUIRE_PLUGIN
 #include <customhudmanager>
+#define REQUIRE_PLUGIN
 
 // Generated from plugin-metadata.json by tools/version_gen.py.
 #include "version_gen"
