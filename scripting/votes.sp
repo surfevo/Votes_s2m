@@ -50,6 +50,7 @@
  */
 
 #include <source2mod/api>
+#include <customhudmanager>
 
 // Generated from plugin-metadata.json by tools/version_gen.py.
 #include "version_gen"
@@ -107,6 +108,11 @@ Settings g_Settings;
 
 VoteKind g_Kind = Vote_None;
 CenterHtmlMenu g_Menu = null;
+CustomHudMenu g_HudMenu = null;
+bool g_HudLoaded;
+int g_SecondsLeft;
+Source2ModTimer g_TickTimer;
+bool g_TickRunning;
 Source2ModTimer g_Timer;
 float g_LastVoteEnd = -1000.0;
 
@@ -135,11 +141,89 @@ public void OnPluginStart()
 	RegisterVoteCommand("voteban", Cmd_VoteBan, PERM_BAN);
 	RegisterVoteCommand("votemap", Cmd_VoteMap, PERM_VOTE);
 	RegisterVoteCommand("cancelvote", Cmd_CancelVote, PERM_VOTE);
+
+	g_HudLoaded = Source2ModNatives.LibraryExists("CustomHud");
 }
 
 public void OnPluginEnd()
 {
 	EndMenu();
+}
+
+public void OnLibraryAdded(const char[] name)
+{
+	if (Source2ModUtils.Equal(name, "CustomHud"))
+		g_HudLoaded = true;
+}
+
+public void OnLibraryRemoved(const char[] name)
+{
+	if (Source2ModUtils.Equal(name, "CustomHud"))
+	{
+		g_HudLoaded = false;
+		g_HudMenu = null;
+	}
+}
+
+bool HasHud()
+{
+	return g_HudLoaded && CustomHud.IsAvailable();
+}
+
+HudColor VoteColor()
+{
+	if (g_Kind == Vote_Kick || g_Kind == Vote_Ban)
+		return HudColor_Red;
+	if (g_Kind == Vote_Map)
+		return HudColor_Gold;
+	return HudColor_Blue;
+}
+
+void UpdateVoteTimerAll()
+{
+	if (!HasHud())
+		return;
+	int voters, voted;
+	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+	{
+		if (!IsVoter(i))
+			continue;
+		voters++;
+		if (ChoiceOf(i) != NO_VOTE)
+			voted++;
+	}
+	char tag[24], timeStr[16], subStr[32];
+	if (g_Kind == Vote_Kick) Source2ModUtils.Copy(tag, sizeof(tag), "VOTE KICK");
+	else if (g_Kind == Vote_Ban) Source2ModUtils.Copy(tag, sizeof(tag), "VOTE BAN");
+	else if (g_Kind == Vote_Map) Source2ModUtils.Copy(tag, sizeof(tag), "VOTE MAP");
+	else Source2ModUtils.Copy(tag, sizeof(tag), "VOTE");
+	Source2ModApi.Format(timeStr, sizeof(timeStr), "0:%02d", g_SecondsLeft > 0 ? g_SecondsLeft : 0);
+	Source2ModApi.Format(subStr, sizeof(subStr), "%d / %d VOTED", voted, voters);
+	HudColor color = g_SecondsLeft <= 5 ? HudColor_Red : VoteColor();
+	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+		if (IsVoter(i))
+			CustomHud.ShowTimer(CPlayerSlot(i), tag, timeStr, subStr, color);
+}
+
+void HideVoteTimerAll()
+{
+	if (!HasHud())
+		return;
+	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+		if (IsVoter(i))
+			CustomHud.HideTimer(CPlayerSlot(i));
+}
+
+public void Timer_VoteTick(any data)
+{
+	if (g_Kind == Vote_None)
+	{
+		g_TickRunning = false;
+		return;
+	}
+	g_SecondsLeft--;
+	if (g_SecondsLeft > 0)
+		UpdateVoteTimerAll();
 }
 
 // The bare name, as Source2Mod plugins name their commands ("vote", "!vote").
@@ -441,31 +525,72 @@ void Begin(VoteKind kind)
 		g_ChoiceUser[i] = 0;
 	}
 
-	g_Menu = new CenterHtmlMenu(g_Question);
-	g_Menu.ExitButton = true;
-	g_Menu.PostSelect = PostSelect_Close;
-	g_Menu.Timeout = g_Settings.duration;
-
-	char text[PLATFORM_MAX_PATH];
-	if (g_YesNo)
+	char text[PLATFORM_MAX_PATH], label[PLATFORM_MAX_PATH + 24];
+	if (HasHud())
 	{
-		Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "Yes");
-		g_Menu.AddMenuOption(text, Menu_Vote, 0);
-		Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "No");
-		g_Menu.AddMenuOption(text, Menu_Vote, 1);
+		g_HudMenu = new CustomHudMenu(g_Question);
+		g_HudMenu.Position = HudMenu_Left;
+		g_HudMenu.DimBackground = false;
+		g_HudMenu.CaptureInput = false;
+		g_HudMenu.CaptureWhenDead = true;
+
+		if (g_YesNo)
+		{
+			Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "Yes");
+			Source2ModApi.Format(label, sizeof(label), "%s\nACCEPT", text);
+			g_HudMenu.AddOption(label, HudMenu_Vote, 0);
+			Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "No");
+			Source2ModApi.Format(label, sizeof(label), "%s\nDECLINE", text);
+			g_HudMenu.AddOption(label, HudMenu_Vote, 1);
+		}
+		else
+		{
+			for (int i = 0; i < g_Answers.Length; i++)
+			{
+				g_Answers.GetString(i, text, sizeof(text));
+				Source2ModApi.Format(label, sizeof(label), "%s\nOPTION", text);
+				g_HudMenu.AddOption(label, HudMenu_Vote, i);
+			}
+		}
+
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+			if (IsVoter(i))
+				g_HudMenu.Open(CPlayerSlot(i));
+
+		g_SecondsLeft = g_Settings.duration;
+		UpdateVoteTimerAll();
+		if (g_TickRunning)
+			Source2ModScheduler.KillTimer(g_TickTimer);
+		g_TickTimer = Source2ModScheduler.AddTimer(1.0, Timer_VoteTick, 0, TIMER_FLAG_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+		g_TickRunning = true;
 	}
 	else
 	{
-		for (int i = 0; i < g_Answers.Length; i++)
-		{
-			g_Answers.GetString(i, text, sizeof(text));
-			g_Menu.AddMenuOption(text, Menu_Vote, i);
-		}
-	}
+		g_Menu = new CenterHtmlMenu(g_Question);
+		g_Menu.ExitButton = true;
+		g_Menu.PostSelect = PostSelect_Close;
+		g_Menu.Timeout = g_Settings.duration;
 
-	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
-		if (IsVoter(i))
-			Source2ModMenus.OpenCenterHtmlMenu(Player(i), g_Menu);
+		if (g_YesNo)
+		{
+			Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "Yes");
+			g_Menu.AddMenuOption(text, Menu_Vote, 0);
+			Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "No");
+			g_Menu.AddMenuOption(text, Menu_Vote, 1);
+		}
+		else
+		{
+			for (int i = 0; i < g_Answers.Length; i++)
+			{
+				g_Answers.GetString(i, text, sizeof(text));
+				g_Menu.AddMenuOption(text, Menu_Vote, i);
+			}
+		}
+
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+			if (IsVoter(i))
+				Source2ModMenus.OpenCenterHtmlMenu(Player(i), g_Menu);
+	}
 
 	g_Timer = Source2ModScheduler.AddTimer(float(g_Settings.duration), Timer_End, 0, TIMER_FLAG_NO_MAPCHANGE);
 }
@@ -483,10 +608,8 @@ void OptionText(int option, int slot, char[] buffer, int maxlen)
 		g_Answers.GetString(option, buffer, maxlen);
 }
 
-public void Menu_Vote(CCSPlayerController player, CenterHtmlMenu menu, int option, any data)
+void RecordVote(CCSPlayerController player, any data)
 {
-	if (g_Kind == Vote_None || menu != g_Menu)
-		return;
 	int slot = player.GetSlot();
 	if (slot < 0 || slot >= MAX_PLAYERS || data < 0 || data >= OptionCount())
 		return;
@@ -497,12 +620,31 @@ public void Menu_Vote(CCSPlayerController player, CenterHtmlMenu menu, int optio
 	char text[PLATFORM_MAX_PATH];
 	OptionText(data, slot, text, sizeof(text));
 	PrintTo(slot, "%t", "Voted For", text);
+	if (HasHud())
+	{
+		CustomHud.ShowToast(CPlayerSlot(slot), HudToast_Info, "VOTE CAST", text, 2.5);
+		UpdateVoteTimerAll();
+	}
 
 	// Everybody voted: no reason to wait for the timer.
 	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
 		if (IsVoter(i) && ChoiceOf(i) == NO_VOTE)
 			return;
 	Source2ModScheduler.NextFrame(Task_EndNow);
+}
+
+public void HudMenu_Vote(CCSPlayerController player, CustomHudMenu menu, int option, any data)
+{
+	if (g_Kind == Vote_None || menu != g_HudMenu)
+		return;
+	RecordVote(player, data);
+}
+
+public void Menu_Vote(CCSPlayerController player, CenterHtmlMenu menu, int option, any data)
+{
+	if (g_Kind == Vote_None || menu != g_Menu)
+		return;
+	RecordVote(player, data);
 }
 
 public void Task_EndNow(any data)
@@ -521,6 +663,17 @@ public void Timer_End(any data)
 
 void EndMenu()
 {
+	if (g_TickRunning)
+	{
+		Source2ModScheduler.KillTimer(g_TickTimer);
+		g_TickRunning = false;
+	}
+	HideVoteTimerAll();
+	if (g_HudMenu != null)
+	{
+		delete g_HudMenu;
+		g_HudMenu = null;
+	}
 	if (g_Menu == null)
 		return;
 	g_Menu.Close();
@@ -571,6 +724,14 @@ void Finish()
 	{
 		OptionText(best, -1, text, sizeof(text));
 		PrintToAll("%t", "Vote Result", text, percent, total);
+		if (HasHud())
+		{
+			char sub[PLATFORM_MAX_PATH + 32];
+			Source2ModApi.Format(sub, sizeof(sub), "%s (%s%% - %d votes)", text, percent, total);
+			for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+				if (IsVoter(i))
+					CustomHud.ShowAnnounce(CPlayerSlot(i), "VOTE RESULT", sub, 4.5, HudColor_Blue);
+		}
 		return;
 	}
 
@@ -585,10 +746,26 @@ void Finish()
 	if (share < need || (g_YesNo && counts[0] == 0))
 	{
 		PrintToAll("%t", "Vote Failed", percent, needed, total);
+		if (HasHud())
+		{
+			char sub[96];
+			Source2ModApi.Format(sub, sizeof(sub), "%s%% / %s%% needed (%d votes)", percent, needed, total);
+			for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+				if (IsVoter(i))
+					CustomHud.ShowAnnounce(CPlayerSlot(i), "VOTE FAILED", sub, 4.0, HudColor_Red);
+		}
 		return;
 	}
 
 	PrintToAll("%t", "Vote Passed", percent, total);
+	if (HasHud())
+	{
+		char sub[96];
+		Source2ModApi.Format(sub, sizeof(sub), "%s%% (%d votes)", percent, total);
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+			if (IsVoter(i))
+				CustomHud.ShowAnnounce(CPlayerSlot(i), "VOTE PASSED", sub, 4.0, HudColor_Green);
+	}
 	switch (kind)
 	{
 		case Vote_Kick: KickTarget();
@@ -818,4 +995,10 @@ public void Cmd_CancelVote(Source2ModCommandContext ctx, Source2ModCommandArgs a
 	char admin[MAX_NAME_LENGTH];
 	CallerName(ctx, admin, sizeof(admin));
 	PrintToAll("%t", "Vote Cancelled", admin);
+	if (HasHud())
+	{
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+			if (IsVoter(i))
+				CustomHud.ShowToast(CPlayerSlot(i), HudToast_Warning, "VOTE CANCELLED", admin, 3.5);
+	}
 }
