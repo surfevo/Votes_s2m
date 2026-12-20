@@ -100,6 +100,11 @@ enum struct Settings
 	int banMinutes;
 	float mapPercent;
 	bool activityNames;
+	bool hudEnabled;        // master toggle for CustomhudManager integration
+	bool hudVoteMenu;       // use Panorama HUD for vote menus (false: CenterHtmlMenu)
+	bool hudTimer;          // show live vote timer widget
+	bool hudToasts;         // show vote cast / cancel toasts
+	bool hudAnnouncements;  // show vote result banner
 }
 
 Settings g_Settings;
@@ -145,6 +150,7 @@ public void OnPluginStart()
 	RegisterVoteCommand("cancelvote", Cmd_CancelVote, PERM_VOTE);
 
 	g_HudLoaded = Source2ModNatives.LibraryExists("CustomHud");
+	Source2ModApi.Log("[Votes] Loaded (CustomHud library=%s, hud=%s, menu=%s, timer=%s)", g_HudLoaded ? "present" : "absent", g_Settings.hudEnabled ? "enabled" : "disabled", g_Settings.hudVoteMenu ? "panorama" : "html", g_Settings.hudTimer ? "on" : "off");
 }
 
 public void OnPluginEnd()
@@ -155,7 +161,10 @@ public void OnPluginEnd()
 public void OnLibraryAdded(const char[] name)
 {
 	if (Source2ModUtils.Equal(name, "CustomHud"))
+	{
 		g_HudLoaded = true;
+		Source2ModApi.Log("[Votes] CustomHud library detected; Panorama vote menu/timer active");
+	}
 }
 
 public void OnLibraryRemoved(const char[] name)
@@ -164,12 +173,13 @@ public void OnLibraryRemoved(const char[] name)
 	{
 		g_HudLoaded = false;
 		g_HudMenu = null;
+		Source2ModApi.Log("[Votes] CustomHud library removed; falling back to CenterHtmlMenu");
 	}
 }
 
 bool HasHud()
 {
-	return g_HudLoaded && CustomHud.IsAvailable();
+	return g_Settings.hudEnabled && g_HudLoaded && CustomHud.IsAvailable();
 }
 
 HudColor VoteColor()
@@ -183,7 +193,7 @@ HudColor VoteColor()
 
 void UpdateVoteTimerAll()
 {
-	if (!HasHud())
+	if (!HasHud() || !g_Settings.hudTimer)
 		return;
 	int voters, voted;
 	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
@@ -267,6 +277,11 @@ void RegisterConfig()
 	defaults.AddInt("/Ban/Minutes", 30, "How long a vote ban bans");
 	defaults.AddFloat("/Map/Percent", 0.60, "Share of the votes cast the winning map needs");
 	defaults.AddBool("/Activity/ShowNames", true, "Name the admin who started a vote (false: \"ADMIN\")");
+	defaults.AddBool("/Hud/Enabled", true, "Enable optional CustomhudManager integration");
+	defaults.AddBool("/Hud/VoteMenu", true, "Use Panorama HUD for vote menus (false: CenterHtmlMenu)");
+	defaults.AddBool("/Hud/Timer", true, "Show live Panorama vote countdown timer");
+	defaults.AddBool("/Hud/Toasts", true, "Show vote cast and cancel Panorama toast cards");
+	defaults.AddBool("/Hud/Announcements", true, "Show vote result Panorama announcement banner");
 
 	// The handle lives as long as the plugin; OnConfig gets it on every reload.
 	defaults.Register("config", OnConfig);
@@ -281,8 +296,18 @@ public void OnConfig(Source2ModConfig config, ConfigChange reason)
 	g_Settings.banPercent = ClampF(CfgFloat(config, "/Ban/Percent", 0.60));
 	g_Settings.banMinutes = Clamp(CfgInt(config, "/Ban/Minutes", 30), 0, 525600);
 	g_Settings.mapPercent = ClampF(CfgFloat(config, "/Map/Percent", 0.60));
-	ISource2ModJSONValue names = config.Find("/Activity/ShowNames");
-	g_Settings.activityNames = names != null ? names.AsBool(true) : true;
+	g_Settings.activityNames = CfgBool(config, "/Activity/ShowNames", true);
+	g_Settings.hudEnabled = CfgBool(config, "/Hud/Enabled", true);
+	g_Settings.hudVoteMenu = CfgBool(config, "/Hud/VoteMenu", true);
+	g_Settings.hudTimer = CfgBool(config, "/Hud/Timer", true);
+	g_Settings.hudToasts = CfgBool(config, "/Hud/Toasts", true);
+	g_Settings.hudAnnouncements = CfgBool(config, "/Hud/Announcements", true);
+}
+
+bool CfgBool(Source2ModConfig config, const char[] pointer, bool def)
+{
+	ISource2ModJSONValue value = config.Find(pointer);
+	return value != null ? value.AsBool(def) : def;
 }
 
 int CfgInt(Source2ModConfig config, const char[] pointer, int def)
@@ -528,7 +553,7 @@ void Begin(VoteKind kind)
 	}
 
 	char text[PLATFORM_MAX_PATH], label[PLATFORM_MAX_PATH + 24];
-	if (HasHud())
+	if (HasHud() && g_Settings.hudVoteMenu)
 	{
 		g_HudMenu = new CustomHudMenu(g_Question);
 		g_HudMenu.Position = HudMenu_Left;
@@ -624,7 +649,8 @@ void RecordVote(CCSPlayerController player, any data)
 	PrintTo(slot, "%t", "Voted For", text);
 	if (HasHud())
 	{
-		CustomHud.ShowToast(CPlayerSlot(slot), HudToast_Info, "VOTE CAST", text, 2.5);
+		if (g_Settings.hudToasts)
+			CustomHud.ShowToast(CPlayerSlot(slot), HudToast_Info, "VOTE CAST", text, 2.5);
 		UpdateVoteTimerAll();
 	}
 
@@ -726,7 +752,7 @@ void Finish()
 	{
 		OptionText(best, -1, text, sizeof(text));
 		PrintToAll("%t", "Vote Result", text, percent, total);
-		if (HasHud())
+		if (HasHud() && g_Settings.hudAnnouncements)
 		{
 			char sub[PLATFORM_MAX_PATH + 32];
 			Source2ModApi.Format(sub, sizeof(sub), "%s (%s%% - %d votes)", text, percent, total);
@@ -748,7 +774,7 @@ void Finish()
 	if (share < need || (g_YesNo && counts[0] == 0))
 	{
 		PrintToAll("%t", "Vote Failed", percent, needed, total);
-		if (HasHud())
+		if (HasHud() && g_Settings.hudAnnouncements)
 		{
 			char sub[96];
 			Source2ModApi.Format(sub, sizeof(sub), "%s%% / %s%% needed (%d votes)", percent, needed, total);
@@ -760,7 +786,7 @@ void Finish()
 	}
 
 	PrintToAll("%t", "Vote Passed", percent, total);
-	if (HasHud())
+	if (HasHud() && g_Settings.hudAnnouncements)
 	{
 		char sub[96];
 		Source2ModApi.Format(sub, sizeof(sub), "%s%% (%d votes)", percent, total);
@@ -997,7 +1023,7 @@ public void Cmd_CancelVote(Source2ModCommandContext ctx, Source2ModCommandArgs a
 	char admin[MAX_NAME_LENGTH];
 	CallerName(ctx, admin, sizeof(admin));
 	PrintToAll("%t", "Vote Cancelled", admin);
-	if (HasHud())
+	if (HasHud() && g_Settings.hudToasts)
 	{
 		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
 			if (IsVoter(i))
